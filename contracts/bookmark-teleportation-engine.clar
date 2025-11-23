@@ -24,26 +24,26 @@
 
 ;; Current bookmark state per (book-id, owner).
 (define-map bookmarks
-  ((book-id uint) (owner principal))
-  ((position uint)
-   (max-position uint)
-   (moves-count uint)
-   (last-moved uint)))
+  { book-id: uint, owner: principal }
+  { position:     uint,
+    max-position: uint,
+    moves-count:  uint,
+    last-moved:   uint })
 
 ;; History of discrete bookmark moves.
 ;; For each (book-id, owner) we maintain a monotonically increasing
 ;; `seq` number to preserve ordering.
 (define-map bookmark-moves
-  ((book-id uint) (owner principal) (seq uint))
-  ((from-position uint)
-   (to-position uint)
-   (moved-at uint)
-   (note (buff MAX-MOVE-NOTE-BYTES))))
+  { book-id: uint, owner: principal, seq: uint }
+  { from-position: uint,
+    to-position:   uint,
+    moved-at:      uint,
+    note:          (buff 80) })
 
 ;; Per (book-id, owner) sequence counters for move history.
 (define-map move-counters
-  ((book-id uint) (owner principal))
-  ((next-seq uint)))
+  { book-id: uint, owner: principal }
+  { next-seq: uint })
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 ;; helpers
@@ -62,8 +62,8 @@
 (define-private (get-bookmark-or-err (book-id uint) (owner principal))
   (let ((maybe (map-get? bookmarks { book-id: book-id, owner: owner })))
     (match maybe
-      bookmark bookmark
-      none     (unwrap-panic (err-bookmark-not-found)))))
+      bookmark (ok bookmark)
+      (err ERR-BOOKMARK-NOT-FOUND))))
 
 ;; Internal: get and increment the next sequence id for a (book-id, owner).
 (define-private (next-move-seq (book-id uint) (owner principal))
@@ -76,12 +76,11 @@
               { book-id: book-id, owner: owner }
               { next-seq: (+ current u1) })
             current))
-      none
-        (begin
-          (map-insert move-counters
-            { book-id: book-id, owner: owner }
-            { next-seq: u2 })
-          u1))))
+      (begin
+        (map-insert move-counters
+          { book-id: book-id, owner: owner }
+          { next-seq: u2 })
+        u1))))
 
 ;; Internal: record a single movement event.
 (define-private (record-move
@@ -89,15 +88,15 @@
     (owner principal)
     (from uint)
     (to uint)
-    (note (buff MAX-MOVE-NOTE-BYTES)))
+    (note (buff 80)))
   (let ((seq (next-move-seq book-id owner)))
     (map-insert bookmark-moves
       { book-id: book-id, owner: owner, seq: seq }
-      { from-position: from
-        to-position:   to
-        moved-at:      (block-height)
-        note:          note }))
-  true)
+      { from-position: from,
+        to-position:   to,
+        moved-at:      seq,
+        note:          note })
+    true))
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 ;; public functions
@@ -114,15 +113,14 @@
     (let ((existing (map-get? bookmarks { book-id: book-id, owner: owner })))
       (match existing
         some-bookmark (err ERR-INVALID-TELEPORT) ;; cannot re-initialize
-        none
-          (begin
-            (map-insert bookmarks
-              { book-id: book-id, owner: owner }
-              { position:     position
-                max-position: max-position
-                moves-count:  u0
-                last-moved:   (block-height) })
-            (ok true))))))
+        (begin
+          (map-insert bookmarks
+            { book-id: book-id, owner: owner }
+            { position:     position,
+              max-position: max-position,
+              moves-count:  u0,
+              last-moved:   u0 })
+          (ok true))))))
 
 ;; Teleport the bookmark to a new absolute position.
 ;; Rules:
@@ -132,9 +130,9 @@
 (define-public (teleport-bookmark
     (book-id uint)
     (new-position uint)
-    (note (buff MAX-MOVE-NOTE-BYTES)))
+    (note (buff 80)))
   (let ((owner tx-sender))
-    (let ((bookmark (get-bookmark-or-err book-id owner)))
+    (let ((bookmark (try! (get-bookmark-or-err book-id owner))))
       (let ((current (get position bookmark))
             (max-pos (get max-position bookmark)))
         (if (or (< new-position current) (> new-position max-pos))
@@ -143,10 +141,10 @@
               (begin
                 (map-set bookmarks
                   { book-id: book-id, owner: owner }
-                  { position:     new-position
-                    max-position: max-pos
-                    moves-count:  (+ moves u1)
-                    last-moved:   (block-height) })
+                  { position:     new-position,
+                    max-position: max-pos,
+                    moves-count:  (+ moves u1),
+                    last-moved:   (+ moves u1) })
                 (record-move book-id owner current new-position note)
                 (ok true))))))))
 
@@ -154,9 +152,9 @@
 (define-public (nudge-bookmark-forward
     (book-id uint)
     (delta uint)
-    (note (buff MAX-MOVE-NOTE-BYTES)))
+    (note (buff 80)))
   (let ((owner tx-sender))
-    (let ((bookmark (get-bookmark-or-err book-id owner)))
+    (let ((bookmark (try! (get-bookmark-or-err book-id owner))))
       (let ((current (get position bookmark))
             (max-pos (get max-position bookmark)))
         (let ((target (+ current delta)))
@@ -167,15 +165,15 @@
 ;; Reset the bookmark back to the beginning (position u0).
 (define-public (reset-bookmark (book-id uint))
   (let ((owner tx-sender))
-    (let ((bookmark (get-bookmark-or-err book-id owner)))
+    (let ((bookmark (try! (get-bookmark-or-err book-id owner))))
       (let ((max-pos (get max-position bookmark)))
         (begin
           (map-set bookmarks
             { book-id: book-id, owner: owner }
-            { position:     u0
-              max-position: max-pos
-              moves-count:  (+ (get moves-count bookmark) u1)
-              last-moved:   (block-height) })
+            { position:     u0,
+              max-position: max-pos,
+              moves-count:  (+ (get moves-count bookmark) u1),
+              last-moved:   (+ (get moves-count bookmark) u1) })
           (record-move book-id owner (get position bookmark) u0 0x)
           (ok true))))))
 
@@ -206,7 +204,7 @@
               (let ((last-seq (- next u1)))
                 (map-get? bookmark-moves
                   { book-id: book-id, owner: owner, seq: last-seq }))))
-      none none)))
+      none)))
 
 ;; Convenience: read the caller's last move.
 (define-read-only (get-my-last-move (book-id uint))
